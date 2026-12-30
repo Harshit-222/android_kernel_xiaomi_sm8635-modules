@@ -44,6 +44,8 @@
 #include "sme_api.h"
 #include "sme_power_save_api.h"
 #include "wlan_hdd_p2p.h"
+#include "wma_api.h"
+#include <cdp_txrx_mon.h>
 #include "wlan_hdd_cfg80211.h"
 #include "wlan_hdd_hostapd.h"
 #include "wlan_hdd_softap_tx_rx.h"
@@ -27807,8 +27809,10 @@ static int __wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
 	qdf_mem_zero(&ch_params, sizeof(struct ch_params));
 
 	req = qdf_mem_malloc(sizeof(struct channel_change_req));
-	if (!req)
+	if (!req) {
+		adapter->monitor_mode_vdev_up_in_progress = false;
 		return -ENOMEM;
+	}
 
 	req->vdev_id = adapter->deflink->vdev_id;
 	req->target_chan_freq = chandef->chan->center_freq;
@@ -27823,10 +27827,23 @@ static int __wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
 	req->center_freq_seg1 = ch_params.center_freq_seg1;
 
 	sme_fill_channel_change_request(mac_handle, req, ch_info->phy_mode);
+
+	/* Keep queued injection frames out of the old channel transition. */
+	status = wma_injection_channel_change_begin(
+			adapter->deflink->vdev_id,
+			chandef->chan->center_freq);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		hdd_warn("failed to quiesce monitor injection: %d", status);
+		qdf_mem_free(req);
+		adapter->monitor_mode_vdev_up_in_progress = false;
+		return qdf_status_to_os_return(status);
+	}
+
 	status = sme_send_channel_change_req(mac_handle, req);
 	qdf_mem_free(req);
 
 	if (status) {
+		wma_injection_channel_change_end();
 		hdd_err_rl("Failed to set sme_RoamChannel for monitor mode status: %d",
 			   status);
 		adapter->monitor_mode_vdev_up_in_progress = false;
@@ -27839,6 +27856,7 @@ static int __wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
 				       &adapter->qdf_monitor_mode_vdev_up_event,
 					WLAN_MONITOR_MODE_VDEV_UP_EVT);
 	if (QDF_IS_STATUS_ERROR(status)) {
+		wma_injection_channel_change_end();
 		hdd_err_rl("monitor vdev up event time out vdev id: %d",
 			  adapter->deflink->vdev_id);
 		if (adapter->qdf_monitor_mode_vdev_up_event.force_set)
@@ -27857,10 +27875,174 @@ static int __wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
 		return qdf_status_to_os_return(status);
 	}
 
+	/* Helper vdev setup rewrites the shared RXDMA ring selection. */
+	status = cdp_refresh_monitor_mode(
+			cds_get_context(QDF_MODULE_ID_SOC), OL_TXRX_PDEV_ID,
+			adapter->deflink->vdev_id);
+	if (QDF_IS_STATUS_ERROR(status))
+		hdd_warn("failed to restore monitor RX filters: %d", status);
+	else
+		msleep(20);
+	wma_injection_channel_change_end();
+
 	hdd_exit();
 
 	return 0;
 }
+
+#if defined(CONFIG_WIRELESS_EXT) && defined(FEATURE_FRAME_INJECTION_SUPPORT)
+static int hdd_monitor_wext_freq_mhz(const struct iw_freq *freq)
+{
+	u64 hz;
+	int exponent;
+
+	if (!freq || freq->m <= 0 || freq->e < 0 || freq->e > 9 ||
+	    freq->i || (freq->flags & ~IW_FREQ_FIXED))
+		return -EINVAL;
+	if (!freq->e) {
+		/* WEXT channel numbers do not distinguish 6 GHz from 2.4/5 GHz. */
+		if (freq->m > 196)
+			return -EINVAL;
+		return ieee80211_channel_to_frequency(freq->m,
+			freq->m <= 14 ? NL80211_BAND_2GHZ : NL80211_BAND_5GHZ);
+	}
+
+	hz = freq->m;
+	for (exponent = 0; exponent < freq->e; exponent++)
+		hz *= 10;
+	if (hz % 1000000 || hz / 1000000 > INT_MAX)
+		return -EINVAL;
+	return hz / 1000000;
+}
+
+static void wlan_hdd_update_chandef(struct cfg80211_chan_def *chandef,
+				    enum phy_ch_width ch_width,
+				    uint32_t ch_cfreq2,
+				    bool is_legacy_phymode);
+
+static int hdd_monitor_wext_get_chandef(struct wiphy *wiphy,
+				      struct hdd_adapter *adapter,
+				      struct cfg80211_chan_def *chandef)
+{
+	struct wlan_channel channel;
+	struct wlan_objmgr_vdev *vdev;
+	struct wlan_channel *active;
+	int ret;
+
+	vdev = hdd_objmgr_get_vdev_by_user(adapter->deflink, WLAN_OSIF_ID);
+	if (!vdev)
+		return -ENODATA;
+	active = wlan_vdev_get_active_channel(vdev);
+	ret = -ENODATA;
+	if (QDF_IS_STATUS_SUCCESS(wlan_vdev_is_up_active_state(vdev)) &&
+	    active && active->ch_freq) {
+		qdf_mem_copy(&channel, active, sizeof(channel));
+		ret = 0;
+	}
+	hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_ID);
+	if (ret)
+		return ret;
+
+	chandef->chan = ieee80211_get_channel(wiphy, channel.ch_freq);
+	if (!chandef->chan)
+		return -EINVAL;
+	chandef->center_freq1 = channel.ch_cfreq1 ?: channel.ch_freq;
+	wlan_hdd_update_chandef(chandef, channel.ch_width,
+				channel.ch_cfreq2, false);
+	wlan_hdd_set_chandef_for_11be(chandef, &channel);
+	return 0;
+}
+
+int wlan_hdd_monitor_wext_set_freq(struct net_device *dev,
+				 const struct iw_freq *freq)
+{
+	struct cfg80211_chan_def active_chandef = {0}, requested = {0}, observed = {0};
+	struct osif_psoc_sync *psoc_sync;
+	struct hdd_adapter *adapter;
+	struct hdd_context *hdd_ctx;
+	struct ieee80211_channel *channel;
+	struct wiphy *wiphy;
+	int mhz, ret;
+
+	mhz = hdd_monitor_wext_freq_mhz(freq);
+	if (mhz <= 0)
+		return mhz ?: -EINVAL;
+	if (!dev || !dev->ieee80211_ptr || !dev->ieee80211_ptr->wiphy)
+		return -ENODEV;
+	wiphy = dev->ieee80211_ptr->wiphy;
+	wiphy_lock(wiphy);
+	ret = osif_psoc_sync_op_start(wiphy_dev(wiphy), &psoc_sync);
+	if (ret)
+		goto unlock;
+	adapter = WLAN_HDD_GET_PRIV_PTR(dev);
+	ret = hdd_validate_adapter(adapter);
+	if (ret || !adapter->deflink || adapter->device_mode != QDF_MONITOR_MODE ||
+	    dev->ieee80211_ptr->iftype != NL80211_IFTYPE_MONITOR) {
+		ret = -EINVAL;
+		goto stop;
+	}
+	hdd_ctx = WLAN_HDD_GET_CTX(adapter);
+	ret = wlan_hdd_validate_context(hdd_ctx);
+	if (ret)
+		goto stop;
+	if (hdd_ctx->wiphy != wiphy) {
+		ret = -EINVAL;
+		goto stop;
+	}
+	if (!netif_running(dev) ||
+	    !test_bit(DEVICE_IFACE_OPENED, &adapter->event_flags)) {
+		ret = -ENETDOWN;
+		goto stop;
+	}
+	if (adapter->delete_in_progress ||
+	    adapter->monitor_mode_vdev_up_in_progress) {
+		ret = -EBUSY;
+		goto stop;
+	}
+	channel = ieee80211_get_channel(wiphy, mhz);
+	if (!channel) {
+		ret = -EINVAL;
+		goto stop;
+	}
+	if (channel->band != NL80211_BAND_2GHZ &&
+	    channel->band != NL80211_BAND_5GHZ) {
+		ret = -EOPNOTSUPP;
+		goto stop;
+	}
+	if (channel->flags & IEEE80211_CHAN_DISABLED) {
+		ret = -EOPNOTSUPP;
+		goto stop;
+	}
+	ret = hdd_monitor_wext_get_chandef(wiphy, adapter, &active_chandef);
+	/* A standalone monitor may not have its first capture channel yet. */
+	if (ret && ret != -ENODATA)
+		goto stop;
+	if (!ret && (!active_chandef.chan || !cfg80211_chandef_valid(&active_chandef))) {
+		ret = -EINVAL;
+		goto stop;
+	}
+	if (!ret && active_chandef.chan->center_freq == mhz) {
+		requested = active_chandef;
+		goto verify;
+	}
+	cfg80211_chandef_create(&requested, channel, NL80211_CHAN_NO_HT);
+	ret = __wlan_hdd_cfg80211_set_mon_ch(wiphy, &requested);
+	if (ret)
+		goto stop;
+verify:
+	ret = hdd_monitor_wext_get_chandef(wiphy, adapter, &observed);
+	if (!ret && requested.width == NL80211_CHAN_WIDTH_20_NOHT &&
+	    observed.width == NL80211_CHAN_WIDTH_20)
+		observed.width = NL80211_CHAN_WIDTH_20_NOHT;
+	if (!ret && !cfg80211_chandef_identical(&requested, &observed))
+		ret = -EIO;
+stop:
+	osif_psoc_sync_op_stop(psoc_sync);
+unlock:
+	wiphy_unlock(wiphy);
+	return ret;
+}
+#endif
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0))
 /*
@@ -29283,6 +29465,56 @@ wlan_hdd_cfg80211_get_channel_sta(struct wiphy *wiphy,
 	return ret;
 }
 
+#ifdef FEATURE_MONITOR_MODE_SUPPORT
+static int
+wlan_hdd_cfg80211_get_channel_mon(struct wiphy *wiphy,
+				  struct cfg80211_chan_def *chandef,
+				  struct hdd_adapter *adapter)
+{
+	struct hdd_station_ctx *sta_ctx;
+	struct hdd_mon_set_ch_info *ch_info;
+	struct wlan_objmgr_vdev *vdev;
+	struct wlan_channel chan_info = {0};
+	struct wlan_channel *des_chan;
+
+	vdev = hdd_objmgr_get_vdev_by_user(adapter->deflink, WLAN_OSIF_ID);
+	if (vdev) {
+		des_chan = wlan_vdev_mlme_get_des_chan(vdev);
+		if (des_chan && des_chan->ch_freq)
+			qdf_mem_copy(&chan_info, des_chan, sizeof(chan_info));
+		hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_ID);
+	}
+
+	/* The monitor context is updated by set_monitor_channel first. */
+	if (!chan_info.ch_freq) {
+		sta_ctx = WLAN_HDD_GET_STATION_CTX_PTR(adapter->deflink);
+		ch_info = &sta_ctx->ch_info;
+		chan_info.ch_freq = ch_info->freq;
+		chan_info.ch_cfreq1 = ch_info->freq;
+		chan_info.ch_width = ch_info->channel_width;
+	}
+
+	if (!chan_info.ch_freq)
+		return -ENODATA;
+
+	chandef->chan = ieee80211_get_channel(wiphy, chan_info.ch_freq);
+	if (!chandef->chan)
+		return -EINVAL;
+
+	chandef->center_freq1 = chan_info.ch_cfreq1 ?: chan_info.ch_freq;
+	chandef->center_freq2 = 0;
+	wlan_hdd_update_chandef(chandef, chan_info.ch_width,
+				chan_info.ch_cfreq2, false);
+	wlan_hdd_set_chandef_for_11be(chandef, &chan_info);
+
+	hdd_debug("monitor freq:%d, ch_width:%d, c_freq1:%d, c_freq2:%d",
+		  chan_info.ch_freq, chandef->width, chandef->center_freq1,
+		  chandef->center_freq2);
+
+	return 0;
+}
+#endif
+
 static int __wlan_hdd_cfg80211_get_channel(struct wiphy *wiphy,
 					   struct wireless_dev *wdev,
 					   struct cfg80211_chan_def *chandef,
@@ -29314,6 +29546,11 @@ static int __wlan_hdd_cfg80211_get_channel(struct wiphy *wiphy,
 		ret = wlan_hdd_cfg80211_get_channel_sta(wiphy, chandef, hdd_ctx,
 							adapter, link_id);
 		break;
+#ifdef FEATURE_MONITOR_MODE_SUPPORT
+	case QDF_MONITOR_MODE:
+		ret = wlan_hdd_cfg80211_get_channel_mon(wiphy, chandef, adapter);
+		break;
+#endif
 	default:
 		return -EINVAL;
 	}

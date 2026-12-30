@@ -87,6 +87,1289 @@
 #include "wlan_fw_offload_main.h"
 #include "target_if_fwol.h"
 
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+#include <linux/atomic.h>
+#include <linux/module.h>
+#include <linux/jiffies.h>
+#include <linux/moduleparam.h>
+#include <linux/mutex.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
+#include <linux/ieee80211.h>
+#include <asm/unaligned.h>
+#include <cdp_txrx_ctrl.h>
+#include <cdp_txrx_injection.h>
+#include <cdp_txrx_mon.h>
+#include <wlan_cmn.h>
+#include "wlan_reg_services_api.h"
+#include "wlan_vdev_mlme_api.h"
+
+#define WMA_INJECTION_DESC_BASE 0xf000
+#define WMA_INJECTION_DESC_MASK 0x0fff
+#define WMA_INJECTION_SLOT_COUNT 256
+#define WMA_INJECTION_INFLIGHT_LIMIT 1
+#define WMA_INJECTION_DP_INFLIGHT_DEFAULT 4
+#define WMA_INJECTION_DP_INFLIGHT_MAX 32
+#define WMA_INJECTION_QUEUE_LIMIT 256
+#define WMA_INJECTION_TIMEOUT (2 * HZ)
+
+static unsigned int wma_injection_dp_inflight_limit =
+	WMA_INJECTION_DP_INFLIGHT_DEFAULT;
+module_param_named(injection_dp_inflight_limit,
+		   wma_injection_dp_inflight_limit, uint, 0644);
+MODULE_PARM_DESC(injection_dp_inflight_limit,
+		 "Maximum direct-DP frames awaiting completion (1-32)");
+
+static bool wma_injection_use_dp = true;
+module_param_named(injection_use_dp, wma_injection_use_dp, bool, 0644);
+MODULE_PARM_DESC(injection_use_dp,
+		 "Use direct DP exception TX (1) or WMI mgmt TX fallback (0)");
+
+static unsigned int wma_injection_dp_flags;
+module_param_named(injection_dp_flags, wma_injection_dp_flags, uint, 0644);
+MODULE_PARM_DESC(injection_dp_flags,
+		 "DP flags: 1=no_chanfreq 2=inv_tid 4=vdev_based 8=no_stand 16=tqm_raw 32=tqm_single");
+
+unsigned int wma_injection_get_dp_flags(void)
+{
+	return READ_ONCE(wma_injection_dp_flags);
+}
+
+struct wma_injection_slot {
+	qdf_nbuf_t nbuf;
+	struct cdp_tx_injection_params params;
+	uint8_t monitor_vdev_id;
+	uint16_t desc_id;
+	unsigned long submitted;
+	int32_t completion_status;
+	bool direct_dp;
+	bool timeout_reported;
+};
+
+/* WMA owns skb->cb while queued; reset it before handing the skb to QDF/DP. */
+struct wma_injection_cb {
+	struct cdp_tx_injection_params params;
+	uint8_t monitor_vdev_id;
+};
+
+static atomic64_t injection_accepted = ATOMIC64_INIT(0);
+static atomic64_t injection_submitted = ATOMIC64_INIT(0);
+static atomic64_t injection_eapol_submitted = ATOMIC64_INIT(0);
+static atomic64_t injection_data_submitted = ATOMIC64_INIT(0);
+static atomic64_t injection_control_submitted = ATOMIC64_INIT(0);
+static atomic64_t injection_send_failed = ATOMIC64_INIT(0);
+static atomic64_t injection_completed = ATOMIC64_INIT(0);
+static atomic64_t injection_completion_failed = ATOMIC64_INIT(0);
+static atomic64_t injection_completion_unknown = ATOMIC64_INIT(0);
+static atomic64_t injection_timed_out = ATOMIC64_INIT(0);
+
+static int wma_injection_stats_get(char *buffer, const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE,
+		"accepted=%lld submitted=%lld data=%lld eapol=%lld control=%lld send_failed=%lld completed=%lld completion_failed=%lld completion_unknown=%lld timed_out=%lld\n",
+		atomic64_read(&injection_accepted),
+		atomic64_read(&injection_submitted),
+		atomic64_read(&injection_data_submitted),
+		atomic64_read(&injection_eapol_submitted),
+		atomic64_read(&injection_control_submitted),
+		atomic64_read(&injection_send_failed),
+		atomic64_read(&injection_completed),
+		atomic64_read(&injection_completion_failed),
+		atomic64_read(&injection_completion_unknown),
+		atomic64_read(&injection_timed_out));
+}
+
+static const struct kernel_param_ops wma_injection_stats_ops = {
+	.get = wma_injection_stats_get,
+};
+module_param_cb(injection_stats, &wma_injection_stats_ops, NULL, 0444);
+MODULE_PARM_DESC(injection_stats, "Monitor TX counters; submitted is not an RF receipt");
+
+struct wma_injection_helper {
+	bool created;
+	bool wmi_created;
+	bool wmi_started;
+	bool wmi_up;
+	bool fw_peer_created;
+	bool dp_attached;
+	bool dp_peer_attached;
+	bool flow_pool_mapped;
+	uint8_t vdev_id;
+	uint8_t monitor_vdev_id;
+	uint16_t peer_id;
+	uint32_t chanfreq;
+	uint8_t interface_mac[QDF_MAC_ADDR_SIZE];
+	uint8_t mac_addr[QDF_MAC_ADDR_SIZE];
+	uint8_t peer_addr[QDF_MAC_ADDR_SIZE];
+};
+
+struct wma_injection_helper_snapshot {
+	uint8_t vdev_id;
+	uint16_t peer_id;
+	bool direct_dp;
+};
+
+static struct {
+	spinlock_t lock;
+	struct mutex helper_lock;
+	struct mutex lifecycle_lock;
+	qdf_nbuf_queue_t pending;
+	struct work_struct work;
+	struct delayed_work reaper;
+	wait_queue_head_t refill_wait;
+	wait_queue_head_t idle_wait;
+	wait_queue_head_t peer_map_wait;
+	struct wma_injection_slot slots[WMA_INJECTION_SLOT_COUNT];
+	struct wma_injection_helper helper;
+	atomic_t refill_busy;
+	tp_wma_handle wma;
+	uint16_t next_desc;
+	uint16_t in_flight;
+	bool initialized;
+	bool active;
+	bool paused;
+	bool channel_change_paused;
+} wma_injection_ctx;
+
+static void wma_injection_work(struct work_struct *work);
+static void wma_injection_reaper(struct work_struct *work);
+static bool wma_injection_wait_for_idle(void);
+static void __wma_injection_destroy_helper(tp_wma_handle wma);
+
+void wma_injection_peer_map_notify(uint8_t vdev_id)
+{
+	if (READ_ONCE(wma_injection_ctx.active) &&
+	    READ_ONCE(wma_injection_ctx.helper.vdev_id) == vdev_id)
+		wake_up_all(&wma_injection_ctx.peer_map_wait);
+}
+
+static void wma_injection_queue_work(void)
+{
+	if (READ_ONCE(wma_injection_ctx.active))
+		queue_work(system_highpri_wq, &wma_injection_ctx.work);
+}
+
+static bool
+wma_injection_get_helper_snapshot(uint8_t monitor_vdev_id,
+				  uint32_t chanfreq,
+				  const uint8_t *interface_mac,
+				  struct wma_injection_helper_snapshot *snapshot)
+{
+	struct wma_injection_helper *helper = &wma_injection_ctx.helper;
+
+	if (!smp_load_acquire(&helper->created) ||
+	    READ_ONCE(helper->monitor_vdev_id) != monitor_vdev_id ||
+	    READ_ONCE(helper->chanfreq) != chanfreq ||
+	    qdf_mem_cmp(helper->interface_mac, interface_mac, QDF_MAC_ADDR_SIZE))
+		return false;
+
+	snapshot->vdev_id = READ_ONCE(helper->vdev_id);
+	snapshot->peer_id = READ_ONCE(helper->peer_id);
+	snapshot->direct_dp = READ_ONCE(wma_injection_use_dp) &&
+			      READ_ONCE(helper->dp_attached) &&
+			      READ_ONCE(helper->dp_peer_attached) &&
+			      READ_ONCE(helper->wmi_started) &&
+			      READ_ONCE(helper->wmi_up);
+	return true;
+}
+
+static void wma_injection_select_mac(uint8_t *helper_mac,
+				     const uint8_t *interface_mac,
+				     const uint8_t *monitor_mac)
+{
+	qdf_mem_copy(helper_mac, interface_mac, QDF_MAC_ADDR_SIZE);
+	if (!qdf_mem_cmp(interface_mac, monitor_mac, QDF_MAC_ADDR_SIZE)) {
+		/* Preserve a distinct locally administered unicast MAC for helper. */
+		helper_mac[0] = (helper_mac[0] ^ 0x04) | 0x02;
+		helper_mac[0] &= ~0x01;
+	}
+}
+
+static QDF_STATUS
+wma_injection_attach_dp(tp_wma_handle wma,
+			struct wma_injection_helper *helper)
+{
+	ol_txrx_soc_handle soc = cds_get_context(QDF_MODULE_ID_SOC);
+	struct cdp_vdev_info vdev_info = {0};
+	cdp_config_param_type val = {0};
+	QDF_STATUS status;
+
+	if (!soc || !wma->pdev)
+		return QDF_STATUS_E_INVAL;
+
+	vdev_info.vdev_mac_addr = helper->mac_addr;
+	vdev_info.vdev_id = helper->vdev_id;
+	vdev_info.vdev_stats_id = helper->vdev_id;
+	vdev_info.op_mode = wlan_op_mode_sta;
+	vdev_info.subtype = wlan_op_subtype_none;
+	vdev_info.qdf_opmode = QDF_STA_MODE;
+	status = cdp_vdev_attach(soc,
+			wlan_objmgr_pdev_get_pdev_id(wma->pdev), &vdev_info);
+	if (QDF_IS_STATUS_ERROR(status))
+		return status;
+	helper->dp_attached = true;
+
+	status = cdp_flow_pool_map(soc, OL_TXRX_PDEV_ID,
+				   helper->vdev_id);
+	if (QDF_IS_STATUS_ERROR(status))
+		goto detach_vdev;
+	helper->flow_pool_mapped = true;
+
+	val.cdp_vdev_param_tx_encap = htt_cmn_pkt_type_raw;
+	status = cdp_txrx_set_vdev_param(soc, helper->vdev_id,
+					   CDP_TX_ENCAP_TYPE, val);
+	if (QDF_IS_STATUS_SUCCESS(status))
+		return status;
+
+	cdp_flow_pool_unmap(soc, OL_TXRX_PDEV_ID,
+			    helper->vdev_id);
+	helper->flow_pool_mapped = false;
+
+detach_vdev:
+	cdp_vdev_detach(soc, helper->vdev_id, NULL, NULL);
+	helper->dp_attached = false;
+	return status;
+}
+
+static void
+wma_injection_detach_dp(struct wma_injection_helper *helper)
+{
+	ol_txrx_soc_handle soc = cds_get_context(QDF_MODULE_ID_SOC);
+
+	if (helper->dp_peer_attached && soc)
+		cdp_peer_delete(soc, helper->vdev_id, helper->peer_addr, 0);
+	helper->dp_peer_attached = false;
+
+	if (helper->flow_pool_mapped && soc)
+		cdp_flow_pool_unmap(soc, OL_TXRX_PDEV_ID,
+				    helper->vdev_id);
+	helper->flow_pool_mapped = false;
+
+	if (helper->dp_attached && soc)
+		cdp_vdev_detach(soc, helper->vdev_id, NULL, NULL);
+	helper->dp_attached = false;
+}
+
+static void wma_injection_unmap_free(tp_wma_handle wma, qdf_nbuf_t nbuf)
+{
+#ifndef CONFIG_HL_SUPPORT
+	qdf_nbuf_unmap_single(wma->qdf_dev, nbuf, QDF_DMA_TO_DEVICE);
+#endif
+	qdf_nbuf_free(nbuf);
+}
+
+static void __wma_injection_destroy_helper(tp_wma_handle wma)
+{
+	struct peer_delete_cmd_params peer_delete = {0};
+	struct vdev_stop_params vdev_stop = {0};
+	struct wma_injection_helper *helper = &wma_injection_ctx.helper;
+
+	smp_store_release(&helper->created, false);
+	if (!wma || !wma->wmi_handle)
+		return;
+
+	if (helper->wmi_up) {
+		wmi_unified_vdev_down_send(wma->wmi_handle, helper->vdev_id);
+		helper->wmi_up = false;
+		msleep(50);
+	}
+	if (helper->fw_peer_created) {
+		peer_delete.vdev_id = helper->vdev_id;
+		wmi_unified_peer_delete_send(wma->wmi_handle,
+					     helper->peer_addr, &peer_delete);
+		helper->fw_peer_created = false;
+		msleep(50);
+	}
+	if (helper->wmi_started) {
+		vdev_stop.vdev_id = helper->vdev_id;
+		wmi_unified_vdev_stop_send(wma->wmi_handle, &vdev_stop);
+		helper->wmi_started = false;
+		msleep(50);
+	}
+	wma_injection_detach_dp(helper);
+	if (helper->wmi_created) {
+		wmi_unified_vdev_delete_send(wma->wmi_handle, helper->vdev_id);
+		helper->wmi_created = false;
+		msleep(50);
+	}
+	wma_info("Injection helper released: monitor=%u helper=%u",
+		 helper->monitor_vdev_id, helper->vdev_id);
+	qdf_mem_zero(helper, sizeof(*helper));
+}
+
+static QDF_STATUS
+wma_injection_send_peer_assoc(tp_wma_handle wma,
+			      struct wma_injection_helper *helper,
+			      uint32_t chanfreq)
+{
+	static const uint8_t rates_2g[] = {
+		0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12,
+		0x18, 0x24, 0x30, 0x48, 0x60, 0x6c
+	};
+	static const uint8_t rates_5g[] = {
+		0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c
+	};
+	struct peer_assoc_params *assoc;
+	uint8_t *rate_pos;
+	const uint8_t *legacy;
+	size_t legacy_count, k;
+	uint32_t fw_phymode;
+	QDF_STATUS status;
+
+	assoc = qdf_mem_malloc(sizeof(*assoc));
+	if (!assoc)
+		return QDF_STATUS_E_NOMEM;
+
+	fw_phymode = wmi_host_to_fw_phymode(chanfreq < 5000 ?
+					     WLAN_PHYMODE_11NG_HT20 :
+					     WLAN_PHYMODE_11NA_HT20);
+	assoc->vdev_id = helper->vdev_id;
+	qdf_mem_copy(assoc->peer_mac, helper->peer_addr, QDF_MAC_ADDR_SIZE);
+	assoc->peer_new_assoc = 1;
+	assoc->peer_associd = 1;
+	assoc->peer_listen_intval = 1;
+	assoc->peer_nss = 1;
+	assoc->peer_phymode = fw_phymode;
+	assoc->peer_rate_caps = WMI_RC_HT_FLAG;
+	assoc->peer_max_mpdu = 65535;
+	assoc->auth_flag = 1;
+	assoc->ht_flag = 1;
+	assoc->qos_flag = 1;
+	assoc->is_wme_set = 1;
+
+	if (chanfreq < 5000) {
+		legacy = rates_2g;
+		legacy_count = ARRAY_SIZE(rates_2g);
+	} else {
+		legacy = rates_5g;
+		legacy_count = ARRAY_SIZE(rates_5g);
+	}
+	rate_pos = (uint8_t *)assoc->peer_legacy_rates.rates;
+	for (k = 0; k < legacy_count; k++)
+		rate_pos[assoc->peer_legacy_rates.num_rates++] = legacy[k];
+
+	rate_pos = (uint8_t *)assoc->peer_ht_rates.rates;
+	for (k = 0; k < 8; k++)
+		rate_pos[assoc->peer_ht_rates.num_rates++] = k;
+
+	status = wmi_unified_peer_assoc_send(wma->wmi_handle, assoc);
+	qdf_mem_free(assoc);
+	wma_info("Injection helper STA peer assoc: helper=%u peer=%u phymode=%u status=%d",
+		 helper->vdev_id, helper->peer_id, fw_phymode, status);
+	return status;
+}
+
+static QDF_STATUS
+__wma_injection_ensure_helper(tp_wma_handle wma, uint8_t monitor_vdev_id,
+			      uint32_t chanfreq, const uint8_t *interface_mac)
+{
+	struct vdev_create_params create = {0};
+	struct vdev_start_params start = {0};
+	struct vdev_up_params up = {0};
+	struct vdev_set_params encap = {0};
+	struct peer_create_params peer = {0};
+	struct wma_injection_helper *helper = &wma_injection_ctx.helper;
+	struct wlan_objmgr_vdev *monitor_vdev;
+	struct vdev_mlme_obj *monitor_mlme;
+	struct wlan_channel *monitor_chan;
+	ol_txrx_soc_handle soc = cds_get_context(QDF_MODULE_ID_SOC);
+	uint8_t *monitor_mac;
+	uint8_t peer_vdev_id;
+	uint32_t dfs_region = 0;
+	const char *stage = "validate";
+	int i, max_id, retries;
+	QDF_STATUS status;
+	QDF_STATUS peer_state_status;
+	QDF_STATUS peer_authorize_status;
+	QDF_STATUS fw_authorize_status;
+
+	if (smp_load_acquire(&helper->created) &&
+	    helper->monitor_vdev_id == monitor_vdev_id &&
+	    helper->chanfreq == chanfreq &&
+	    !qdf_mem_cmp(helper->interface_mac, interface_mac, QDF_MAC_ADDR_SIZE))
+		return QDF_STATUS_SUCCESS;
+	if (smp_load_acquire(&helper->created)) {
+		/* Refill owns helper setup; completions may still use the old peer. */
+		if (!wma_injection_wait_for_idle())
+			return QDF_STATUS_E_BUSY;
+		__wma_injection_destroy_helper(wma);
+	}
+
+	if (!soc || monitor_vdev_id >= wma->max_bssid ||
+	    !wma->interfaces[monitor_vdev_id].vdev)
+		return QDF_STATUS_E_INVAL;
+	monitor_vdev = wma->interfaces[monitor_vdev_id].vdev;
+	monitor_mac = wlan_vdev_mlme_get_macaddr(monitor_vdev);
+	if (!monitor_mac)
+		return QDF_STATUS_E_INVAL;
+	monitor_mlme = wlan_vdev_mlme_get_cmpt_obj(monitor_vdev);
+	monitor_chan = wlan_vdev_mlme_get_des_chan(monitor_vdev);
+	if (!monitor_chan || monitor_chan->ch_freq != chanfreq)
+		monitor_chan = wlan_vdev_mlme_get_bss_chan(monitor_vdev);
+	if (!monitor_mlme || !monitor_chan ||
+	    monitor_chan->ch_freq != chanfreq)
+		return QDF_STATUS_E_AGAIN;
+
+	max_id = qdf_min((int)wma->max_bssid - 1,
+			 CFG_TGT_NUM_VDEV - 2);
+	for (i = max_id; i >= 0; i--)
+		if (i != monitor_vdev_id && !wma->interfaces[i].vdev)
+			break;
+	if (i < 0)
+		return QDF_STATUS_E_RESOURCES;
+
+	helper->vdev_id = i;
+	helper->monitor_vdev_id = monitor_vdev_id;
+	helper->chanfreq = chanfreq;
+	qdf_mem_copy(helper->interface_mac, interface_mac, QDF_MAC_ADDR_SIZE);
+	wma_injection_select_mac(helper->mac_addr, interface_mac, monitor_mac);
+	qdf_mem_copy(helper->peer_addr, helper->mac_addr, QDF_MAC_ADDR_SIZE);
+	helper->peer_addr[5] ^= 0x01;
+	helper->peer_id = CDP_INVALID_PEER;
+
+	stage = "peer_address";
+	if (wma_objmgr_peer_exist(wma, helper->mac_addr, &peer_vdev_id)) {
+		status = QDF_STATUS_E_BUSY;
+		goto fail;
+	}
+
+	stage = "vdev_create";
+	create.vdev_id = helper->vdev_id;
+	create.type = WMI_VDEV_TYPE_STA;
+	create.nss_2g = 1;
+	create.nss_5g = 1;
+	status = wmi_unified_vdev_create_send(wma->wmi_handle,
+					      helper->mac_addr, &create);
+	if (QDF_IS_STATUS_ERROR(status))
+		goto fail;
+	helper->wmi_created = true;
+	msleep(50);
+
+	stage = "dp_attach";
+	status = wma_injection_attach_dp(wma, helper);
+	if (QDF_IS_STATUS_ERROR(status))
+		goto fail;
+
+	stage = "raw_encap";
+	encap.vdev_id = helper->vdev_id;
+	encap.param_id = wmi_vdev_param_tx_encap_type;
+	encap.param_value = htt_cmn_pkt_type_raw;
+	status = wmi_unified_vdev_set_param_send(wma->wmi_handle, &encap);
+	if (QDF_IS_STATUS_ERROR(status))
+		goto fail;
+
+	stage = "dp_peer_create";
+	status = cdp_peer_create(soc, helper->vdev_id, helper->peer_addr);
+	if (QDF_IS_STATUS_ERROR(status))
+		goto fail;
+	helper->dp_peer_attached = true;
+
+	stage = "fw_peer_create";
+	peer.peer_addr = helper->peer_addr;
+	peer.peer_type = WMI_PEER_TYPE_DEFAULT;
+	peer.vdev_id = helper->vdev_id;
+	status = wmi_unified_peer_create_send(wma->wmi_handle, &peer);
+	if (QDF_IS_STATUS_ERROR(status))
+		goto fail;
+	helper->fw_peer_created = true;
+
+	stage = "peer_map";
+	for (retries = 0; retries < 20; retries++) {
+		helper->peer_id = cdp_get_peer_id(soc, helper->vdev_id,
+						 helper->peer_addr);
+		if (helper->peer_id != CDP_INVALID_PEER)
+			break;
+		wait_event_timeout(wma_injection_ctx.peer_map_wait,
+				   cdp_get_peer_id(soc, helper->vdev_id,
+						   helper->peer_addr) !=
+				   CDP_INVALID_PEER,
+				   msecs_to_jiffies(10));
+	}
+	if (helper->peer_id == CDP_INVALID_PEER) {
+		status = QDF_STATUS_E_AGAIN;
+		goto fail;
+	}
+
+	stage = "peer_setup";
+	status = cdp_peer_setup(soc, helper->vdev_id,
+				helper->peer_addr, NULL);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		/*
+		 * wifi3 rejects setup completion for an AP BSS/self peer after
+		 * performing its legacy peer setup. Accept it only for the
+		 * helper's own self peer.
+		 */
+		if (qdf_mem_cmp(helper->peer_addr, helper->mac_addr,
+				QDF_MAC_ADDR_SIZE))
+			goto fail;
+		status = QDF_STATUS_SUCCESS;
+	}
+
+	stage = "vdev_start";
+	start.vdev_id = helper->vdev_id;
+	start.channel.chan_id = monitor_chan->ch_ieee;
+	start.channel.pwr = monitor_mlme->mgmt.generic.tx_power;
+	start.channel.mhz = chanfreq;
+	start.channel.half_rate = monitor_mlme->mgmt.rate_info.half_rate;
+	start.channel.quarter_rate = monitor_mlme->mgmt.rate_info.quarter_rate;
+	start.channel.dfs_set = wlan_reg_is_dfs_for_freq(wma->pdev,
+							 chanfreq);
+	start.channel.is_chan_passive = start.channel.dfs_set;
+	start.channel.allow_ht = monitor_mlme->proto.ht_info.allow_ht;
+	start.channel.allow_vht = monitor_mlme->proto.vht_info.allow_vht;
+	/* MLME stores the firmware/WMI phymode required by vdev_start. */
+	start.channel.phy_mode = monitor_mlme->mgmt.generic.phy_mode;
+	start.channel.cfreq1 = monitor_chan->ch_cfreq1 ?: chanfreq;
+	start.channel.cfreq2 = monitor_chan->ch_cfreq2;
+	start.channel.maxpower = monitor_mlme->mgmt.generic.maxpower;
+	start.channel.minpower = monitor_mlme->mgmt.generic.minpower;
+	start.channel.maxregpower = monitor_mlme->mgmt.generic.maxregpower;
+	start.channel.antennamax = monitor_mlme->mgmt.generic.antennamax;
+	start.channel.reg_class_id = monitor_mlme->mgmt.generic.reg_class_id;
+#ifdef WLAN_FEATURE_11BE
+	start.channel.puncture_bitmap = monitor_chan->puncture_bitmap;
+	start.eht_ops = monitor_mlme->proto.eht_ops_info.eht_ops;
+#endif
+	start.beacon_interval = 100;
+	start.dtim_period = 1;
+	start.preferred_tx_streams = 1;
+	start.preferred_rx_streams = 1;
+	wlan_reg_get_dfs_region(wma->pdev, &dfs_region);
+	start.regdomain = dfs_region;
+	start.he_ops = monitor_mlme->proto.he_ops_info.he_ops;
+	status = wmi_unified_vdev_start_send(wma->wmi_handle, &start);
+	if (QDF_IS_STATUS_ERROR(status))
+		goto fail;
+	helper->wmi_started = true;
+	msleep(50);
+
+	peer_state_status = cdp_peer_state_update(
+			soc, helper->peer_addr, OL_TXRX_PEER_STATE_AUTH);
+	peer_authorize_status = cdp_peer_authorize(
+			soc, helper->vdev_id, helper->peer_addr, 1);
+	fw_authorize_status = wma_set_peer_param(
+			wma, helper->peer_addr, WMI_HOST_PEER_AUTHORIZE, 1,
+			helper->vdev_id);
+	if (QDF_IS_STATUS_ERROR(peer_state_status) ||
+	    QDF_IS_STATUS_ERROR(peer_authorize_status) ||
+	    QDF_IS_STATUS_ERROR(fw_authorize_status))
+		wma_warn("Injection helper authorization incomplete: state=%d host=%d fw=%d",
+			 peer_state_status, peer_authorize_status,
+			 fw_authorize_status);
+
+	stage = "peer_assoc";
+	status = wma_injection_send_peer_assoc(wma, helper, chanfreq);
+	if (QDF_IS_STATUS_ERROR(status))
+		goto fail;
+	msleep(20);
+
+	stage = "vdev_up";
+	wma_info("Injection helper sending STA vdev_up: helper=%u peer=%u",
+		 helper->vdev_id, helper->peer_id);
+	up.vdev_id = helper->vdev_id;
+	up.assoc_id = 1;
+	status = wmi_unified_vdev_up_send(wma->wmi_handle,
+					  helper->peer_addr, &up);
+	if (QDF_IS_STATUS_ERROR(status))
+		goto fail;
+	helper->wmi_up = true;
+	msleep(50);
+
+	stage = "monitor_filters";
+	wma_info("Injection helper refreshing monitor filters: monitor=%u",
+		 monitor_vdev_id);
+	status = cdp_refresh_monitor_mode(soc, OL_TXRX_PDEV_ID,
+					  monitor_vdev_id);
+	if (QDF_IS_STATUS_ERROR(status))
+		goto fail;
+
+	smp_store_release(&helper->created, true);
+	wma_info("Injection TX helper ready: monitor=%u helper=%u peer=%u freq=%u mac=%pM bssid=%pM",
+		 monitor_vdev_id, helper->vdev_id, helper->peer_id,
+		 chanfreq, helper->mac_addr, helper->peer_addr);
+	return QDF_STATUS_SUCCESS;
+fail:
+	wma_err("Injection helper setup failed: stage=%s monitor=%u helper=%u status=%d peer=%u",
+		stage, monitor_vdev_id, helper->vdev_id, status,
+		helper->peer_id);
+	__wma_injection_destroy_helper(wma);
+	return status;
+}
+
+static bool wma_injection_wait_for_idle(void)
+{
+	return wait_event_timeout(wma_injection_ctx.idle_wait,
+				  !READ_ONCE(wma_injection_ctx.in_flight),
+				  2 * HZ) != 0;
+}
+
+static bool wma_injection_wait_for_refill(void)
+{
+	return wait_event_timeout(wma_injection_ctx.refill_wait,
+				  !atomic_read_acquire(
+					  &wma_injection_ctx.refill_busy),
+				  2 * HZ) != 0;
+}
+
+static uint16_t wma_injection_next_desc(void)
+{
+	uint16_t desc_id;
+	unsigned long flags;
+
+	spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+	desc_id = WMA_INJECTION_DESC_BASE |
+		  (wma_injection_ctx.next_desc++ & WMA_INJECTION_DESC_MASK);
+	spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+	return desc_id;
+}
+
+static uint16_t wma_injection_inflight_limit(void)
+{
+	unsigned int limit = READ_ONCE(wma_injection_dp_inflight_limit);
+
+	if (!smp_load_acquire(&wma_injection_ctx.helper.created))
+		return WMA_INJECTION_INFLIGHT_LIMIT;
+	return clamp_t(unsigned int, limit, 1, WMA_INJECTION_DP_INFLIGHT_MAX);
+}
+
+static QDF_STATUS
+wma_injection_send(tp_wma_handle wma, qdf_nbuf_t nbuf,
+		   uint8_t monitor_vdev_id,
+		   const struct cdp_tx_injection_params *tx_params,
+		   bool allow_setup)
+{
+	struct wmi_mgmt_params params = {0};
+	struct cdp_tx_injection_params eff_params = *tx_params;
+	struct cdp_tx_exception_metadata tx_exc = {0};
+	struct wma_injection_helper_snapshot helper;
+	struct wma_injection_slot *slot;
+	ol_txrx_soc_handle soc;
+	qdf_nbuf_t unsent;
+	bool direct_dp;
+	uint32_t chanfreq;
+	uint16_t desc_id;
+	unsigned long flags;
+	__le16 frame_control;
+	QDF_STATUS status;
+
+	if (monitor_vdev_id >= wma->max_bssid ||
+	    !wma->interfaces[monitor_vdev_id].vdev)
+		return QDF_STATUS_E_INVAL;
+	chanfreq = wma->interfaces[monitor_vdev_id].ch_freq;
+	if (!chanfreq)
+		return QDF_STATUS_E_INVAL;
+	if (tx_params->chanfreq && tx_params->chanfreq != chanfreq)
+		return QDF_STATUS_E_INVAL;
+	if (eff_params.rate_valid &&
+	    eff_params.preamble == CDP_INJECTION_CCK &&
+	    (chanfreq < 2400 || chanfreq >= 2500)) {
+		/* Tools like aireplay-ng tag 1 Mbps CCK even on 5 GHz; map to 6 Mbps OFDM. */
+		eff_params.preamble = CDP_INJECTION_OFDM;
+		eff_params.mcs_mask = BIT(4);
+	}
+	frame_control = cpu_to_le16(get_unaligned_le16(qdf_nbuf_data(nbuf)));
+
+	if (!wma_injection_get_helper_snapshot(monitor_vdev_id, chanfreq,
+					       tx_params->interface_mac,
+					       &helper)) {
+		if (!allow_setup)
+			return QDF_STATUS_E_AGAIN;
+		mutex_lock(&wma_injection_ctx.helper_lock);
+		status = __wma_injection_ensure_helper(wma, monitor_vdev_id,
+						       chanfreq,
+						       tx_params->interface_mac);
+		if (!QDF_IS_STATUS_ERROR(status) &&
+		    !wma_injection_get_helper_snapshot(monitor_vdev_id, chanfreq,
+						       tx_params->interface_mac,
+						       &helper))
+			status = QDF_STATUS_E_AGAIN;
+		mutex_unlock(&wma_injection_ctx.helper_lock);
+		if (QDF_IS_STATUS_ERROR(status))
+			return status;
+	}
+	if (!allow_setup && !helper.direct_dp)
+		return QDF_STATUS_E_AGAIN;
+	/* WMI management fallback only carries management frames. */
+	if (!helper.direct_dp && !ieee80211_is_mgmt(frame_control))
+		return QDF_STATUS_E_NOSUPPORT;
+	if (tx_params->no_ack)
+		pr_info_once("wlan injection: NOACK uses one TX attempt; firmware ACK timing and raw sequence preservation require RF validation\n");
+
+	desc_id = wma_injection_next_desc();
+	slot = &wma_injection_ctx.slots[desc_id % WMA_INJECTION_SLOT_COUNT];
+	direct_dp = helper.direct_dp;
+	spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+	if (slot->nbuf) {
+		spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+		return QDF_STATUS_E_BUSY;
+	}
+
+	params.tx_frame = nbuf;
+	params.frm_len = qdf_nbuf_len(nbuf);
+	params.vdev_id = helper.vdev_id;
+	params.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
+	params.chanfreq = chanfreq;
+	params.desc_id = desc_id;
+	params.pdata = qdf_nbuf_data(nbuf);
+	params.qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
+	params.tx_params_valid = true;
+	params.tx_param.retry_limit = tx_params->retries_valid ?
+				     tx_params->retries : 1;
+
+	slot->nbuf = nbuf;
+	slot->params = eff_params;
+	slot->monitor_vdev_id = monitor_vdev_id;
+	slot->params.chanfreq = chanfreq;
+	slot->desc_id = desc_id;
+	slot->submitted = jiffies;
+	slot->completion_status = -ENODATA;
+	slot->direct_dp = direct_dp;
+	wma_injection_ctx.in_flight++;
+	spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+	if (direct_dp) {
+		soc = cds_get_context(QDF_MODULE_ID_SOC);
+		qdf_nbuf_set_next(nbuf, NULL);
+		QDF_NBUF_CB_TX_PACKET_TO_FW(nbuf) = 0;
+		QDF_NBUF_CB_MGMT_TXRX_DESC_ID(nbuf) = desc_id;
+		tx_exc.peer_id = (READ_ONCE(wma_injection_dp_flags) & BIT(2)) ?
+				 CDP_INVALID_PEER : helper.peer_id;
+		tx_exc.tid = (READ_ONCE(wma_injection_dp_flags) & BIT(1)) ?
+			     HTT_INVALID_TID : tx_params->tid;
+		tx_exc.tx_encap_type = htt_cmn_pkt_type_raw;
+		tx_exc.sec_type = CDP_INVALID_SEC_TYPE;
+		tx_exc.is_tx_sniffer = (READ_ONCE(wma_injection_dp_flags) & BIT(5)) ? 0 : 1;
+		tx_exc.ppdu_cookie = desc_id;
+		if (!atomic64_read(&injection_submitted))
+			wma_info("Injection first DP TX submit: helper=%u peer=%u len=%zu desc=0x%x flags=0x%x",
+				 params.vdev_id, tx_exc.peer_id,
+				 qdf_nbuf_len(nbuf), desc_id,
+				 READ_ONCE(wma_injection_dp_flags));
+		if (READ_ONCE(wma_injection_dp_flags) & BIT(4))
+			unsent = (soc && soc->ops && soc->ops->cmn_drv_ops &&
+				  soc->ops->cmn_drv_ops->tx_send) ?
+				 soc->ops->cmn_drv_ops->tx_send(soc,
+								params.vdev_id,
+								nbuf) : nbuf;
+		else
+			unsent = soc ? cdp_tx_send_exc(soc, params.vdev_id, nbuf, &tx_exc) : nbuf;
+		if (!atomic64_read(&injection_submitted))
+			wma_info("Injection first DP TX returned: unsent=%d", !!unsent);
+		if (unsent) {
+			status = QDF_STATUS_E_BUSY;
+		} else {
+			/* Completion releases this slot from the wifi3 free path. */
+			status = QDF_STATUS_SUCCESS;
+		}
+	} else {
+		status = wmi_mgmt_unified_cmd_send(wma->wmi_handle, &params);
+	}
+	if (QDF_IS_STATUS_ERROR(status)) {
+		spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+		if (slot->nbuf && slot->desc_id == desc_id) {
+			qdf_mem_zero(slot, sizeof(*slot));
+			if (wma_injection_ctx.in_flight)
+				wma_injection_ctx.in_flight--;
+		}
+		spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+		wake_up_all(&wma_injection_ctx.idle_wait);
+	} else {
+		atomic64_inc(&injection_submitted);
+		if (tx_params->is_data)
+			atomic64_inc(&injection_data_submitted);
+		if (tx_params->is_eapol)
+			atomic64_inc(&injection_eapol_submitted);
+		if (ieee80211_is_ctl(frame_control))
+			atomic64_inc(&injection_control_submitted);
+	}
+	return status;
+}
+
+static void wma_injection_refill(bool allow_setup)
+{
+	qdf_nbuf_t nbuf;
+	struct wma_injection_cb cb;
+	uint8_t monitor_vdev_id;
+	unsigned long flags;
+	bool defer_to_worker = false;
+	bool kick_worker;
+	QDF_STATUS status;
+
+	if (atomic_cmpxchg_acquire(&wma_injection_ctx.refill_busy, 0, 1)) {
+		if (!allow_setup)
+			wma_injection_queue_work();
+		return;
+	}
+
+	while (true) {
+		spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+		if (!wma_injection_ctx.active ||
+		    !qdf_nbuf_queue_len(&wma_injection_ctx.pending) ||
+		    wma_injection_ctx.paused ||
+		    wma_injection_ctx.in_flight >=
+					wma_injection_inflight_limit()) {
+			spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+			break;
+		}
+		nbuf = qdf_nbuf_queue_remove(&wma_injection_ctx.pending);
+		spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+
+		memcpy(&cb, nbuf->cb, sizeof(cb));
+		monitor_vdev_id = cb.monitor_vdev_id;
+		qdf_nbuf_reset_ctxt(nbuf);
+		status = wma_injection_send(wma_injection_ctx.wma, nbuf,
+					    monitor_vdev_id, &cb.params,
+					    allow_setup);
+		if (QDF_IS_STATUS_ERROR(status)) {
+			if (!allow_setup && status == QDF_STATUS_E_AGAIN) {
+				spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+				if (wma_injection_ctx.active) {
+					memcpy(nbuf->cb, &cb, sizeof(cb));
+					qdf_nbuf_queue_insert_head(
+						&wma_injection_ctx.pending, nbuf);
+					nbuf = NULL;
+					defer_to_worker = true;
+				}
+				spin_unlock_irqrestore(&wma_injection_ctx.lock,
+						       flags);
+				if (nbuf)
+					qdf_nbuf_free(nbuf);
+				break;
+			}
+			wma_err_rl("Injection send failed: status=%d vdev=%u",
+				   status, monitor_vdev_id);
+			atomic64_inc(&injection_send_failed);
+			qdf_nbuf_free(nbuf);
+		}
+	}
+
+	atomic_set_release(&wma_injection_ctx.refill_busy, 0);
+	wake_up_all(&wma_injection_ctx.refill_wait);
+	spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+	kick_worker = wma_injection_ctx.active &&
+		      !wma_injection_ctx.paused &&
+		      qdf_nbuf_queue_len(&wma_injection_ctx.pending) &&
+		      wma_injection_ctx.in_flight <
+					wma_injection_inflight_limit();
+	spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+	if (defer_to_worker || kick_worker)
+		wma_injection_queue_work();
+}
+
+static void wma_injection_work(struct work_struct *work)
+{
+	wma_injection_refill(true);
+}
+
+static void wma_injection_reaper(struct work_struct *work)
+{
+	struct wma_injection_slot *slot;
+	qdf_nbuf_t nbuf;
+	unsigned long flags;
+	bool wake_worker = false;
+	int i;
+
+	for (i = 0; i < WMA_INJECTION_SLOT_COUNT; i++) {
+		slot = &wma_injection_ctx.slots[i];
+		nbuf = NULL;
+		spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+		if (!slot->nbuf ||
+		    !time_after(jiffies, slot->submitted + WMA_INJECTION_TIMEOUT)) {
+			spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+			continue;
+		}
+		if (slot->direct_dp) {
+			if (!slot->timeout_reported) {
+				slot->timeout_reported = true;
+				wma_warn("Direct injection completion timed out: desc=%u",
+					 slot->desc_id);
+				atomic64_inc(&injection_timed_out);
+			}
+			/* Only the DP completion path may return DMA ownership. */
+			wma_injection_ctx.paused = true;
+			spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+			continue;
+		}
+		atomic64_inc(&injection_timed_out);
+		nbuf = slot->nbuf;
+		qdf_mem_zero(slot, sizeof(*slot));
+		if (wma_injection_ctx.in_flight)
+			wma_injection_ctx.in_flight--;
+		wake_worker = true;
+		spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+		wma_injection_unmap_free(wma_injection_ctx.wma, nbuf);
+	}
+	wake_up_all(&wma_injection_ctx.idle_wait);
+	if (wake_worker && wma_injection_ctx.active)
+		wma_injection_queue_work();
+	if (wma_injection_ctx.active)
+		schedule_delayed_work(&wma_injection_ctx.reaper, HZ);
+}
+
+QDF_STATUS wma_injection_tx(qdf_nbuf_t nbuf, uint8_t monitor_vdev_id,
+			    const struct cdp_tx_injection_params *params)
+{
+	struct wma_injection_cb cb = {
+		.params = *params,
+		.monitor_vdev_id = monitor_vdev_id,
+	};
+	unsigned long flags;
+	bool kick_worker;
+
+	spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+	if (!wma_injection_ctx.active) {
+		spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+		return QDF_STATUS_E_AGAIN;
+	}
+	if (qdf_nbuf_queue_len(&wma_injection_ctx.pending) >=
+	    WMA_INJECTION_QUEUE_LIMIT) {
+		spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+		return QDF_STATUS_E_BUSY;
+	}
+	BUILD_BUG_ON(sizeof(cb) > sizeof(nbuf->cb));
+	memcpy(nbuf->cb, &cb, sizeof(cb));
+	qdf_nbuf_queue_add(&wma_injection_ctx.pending, nbuf);
+	atomic64_inc(&injection_accepted);
+	kick_worker = !wma_injection_ctx.paused &&
+		      wma_injection_ctx.in_flight <
+					wma_injection_inflight_limit();
+	spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+	if (kick_worker)
+		wma_injection_queue_work();
+	return QDF_STATUS_SUCCESS;
+}
+
+bool wma_injection_get_tx_params(qdf_nbuf_t nbuf,
+				struct cdp_tx_injection_params *params)
+{
+	uint16_t desc_id = QDF_NBUF_CB_MGMT_TXRX_DESC_ID(nbuf);
+	struct wma_injection_slot *slot;
+	unsigned long flags;
+	bool found = false;
+
+	if (!cdp_nbuf_is_injection(nbuf))
+		return false;
+	slot = &wma_injection_ctx.slots[desc_id % WMA_INJECTION_SLOT_COUNT];
+	spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+	if (slot->nbuf == nbuf && slot->desc_id == desc_id && slot->direct_dp) {
+		*params = slot->params;
+		found = true;
+	}
+	spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+	return found;
+}
+
+bool wma_injection_tx_begin(qdf_nbuf_t nbuf,
+			    struct cdp_injection_tx_guard *guard)
+{
+	uint16_t desc_id = QDF_NBUF_CB_MGMT_TXRX_DESC_ID(nbuf);
+	struct wma_injection_slot *slot;
+	unsigned long flags;
+	bool valid;
+
+	guard->held = false;
+	if (!cdp_nbuf_is_injection(nbuf))
+		return true;
+	slot = &wma_injection_ctx.slots[desc_id % WMA_INJECTION_SLOT_COUNT];
+	spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+	valid = wma_injection_ctx.active && !wma_injection_ctx.paused &&
+		slot->nbuf == nbuf && slot->desc_id == desc_id && slot->direct_dp;
+	spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+	return valid;
+}
+
+void wma_injection_tx_end(struct cdp_injection_tx_guard *guard)
+{
+	guard->held = false;
+}
+
+QDF_STATUS
+wma_injection_channel_change_begin(uint8_t monitor_vdev_id,
+				   uint32_t chanfreq)
+{
+	tp_wma_handle wma = wma_injection_ctx.wma;
+	struct wma_injection_helper *helper = &wma_injection_ctx.helper;
+	QDF_STATUS status = QDF_STATUS_SUCCESS;
+	unsigned long flags;
+
+	if (!READ_ONCE(wma_injection_ctx.active) || !wma)
+		return QDF_STATUS_SUCCESS;
+	if (!chanfreq || monitor_vdev_id >= wma->max_bssid ||
+	    !wma->interfaces[monitor_vdev_id].vdev)
+		return QDF_STATUS_E_INVAL;
+
+	mutex_lock(&wma_injection_ctx.lifecycle_lock);
+	spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+	if (!wma_injection_ctx.active) {
+		spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+		mutex_unlock(&wma_injection_ctx.lifecycle_lock);
+		return QDF_STATUS_SUCCESS;
+	}
+	if (wma_injection_ctx.channel_change_paused) {
+		spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+		mutex_unlock(&wma_injection_ctx.lifecycle_lock);
+		return QDF_STATUS_E_BUSY;
+	}
+	wma_injection_ctx.paused = true;
+	wma_injection_ctx.channel_change_paused = true;
+	spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+	flush_work(&wma_injection_ctx.work);
+
+	if (!wma_injection_wait_for_refill()) {
+		wma_warn("Timed out draining injection refill for channel change");
+		status = QDF_STATUS_E_TIMEOUT;
+	} else {
+		mutex_lock(&wma_injection_ctx.helper_lock);
+		if (!wma_injection_wait_for_idle()) {
+			wma_warn("Timed out draining injection for channel change");
+			status = QDF_STATUS_E_BUSY;
+		} else if (smp_load_acquire(&helper->created) &&
+			   (helper->monitor_vdev_id != monitor_vdev_id ||
+			    helper->chanfreq != chanfreq)) {
+			__wma_injection_destroy_helper(wma);
+		}
+		mutex_unlock(&wma_injection_ctx.helper_lock);
+	}
+
+	if (QDF_IS_STATUS_ERROR(status)) {
+		spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+		wma_injection_ctx.channel_change_paused = false;
+		wma_injection_ctx.paused = false;
+		spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+	}
+	mutex_unlock(&wma_injection_ctx.lifecycle_lock);
+	if (QDF_IS_STATUS_ERROR(status))
+		wma_injection_queue_work();
+
+	return status;
+}
+
+void wma_injection_channel_change_end(void)
+{
+	unsigned long flags;
+	bool resume = false;
+
+	mutex_lock(&wma_injection_ctx.lifecycle_lock);
+	spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+	if (wma_injection_ctx.channel_change_paused) {
+		wma_injection_ctx.channel_change_paused = false;
+		if (wma_injection_ctx.active) {
+			wma_injection_ctx.paused = false;
+			resume = true;
+		}
+	}
+	spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+	mutex_unlock(&wma_injection_ctx.lifecycle_lock);
+
+	if (resume)
+		wma_injection_queue_work();
+}
+
+bool wma_injection_complete(void *wma_context, uint16_t desc_id,
+			    uint32_t status)
+{
+	tp_wma_handle wma = wma_context;
+	struct wma_injection_slot *slot;
+	qdf_nbuf_t nbuf;
+	unsigned long flags;
+
+	if ((desc_id & ~WMA_INJECTION_DESC_MASK) != WMA_INJECTION_DESC_BASE)
+		return false;
+	slot = &wma_injection_ctx.slots[desc_id % WMA_INJECTION_SLOT_COUNT];
+	spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+	if (!slot->nbuf || slot->desc_id != desc_id || slot->direct_dp) {
+		spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+		return true;
+	}
+	nbuf = slot->nbuf;
+	qdf_mem_zero(slot, sizeof(*slot));
+	if (wma_injection_ctx.in_flight)
+		wma_injection_ctx.in_flight--;
+	spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+	atomic64_inc(&injection_completed);
+	if (status != WMI_MGMT_TX_COMP_TYPE_COMPLETE_OK) {
+		atomic64_inc(&injection_completion_failed);
+		wma_warn("Injection completion failed: desc=%u status=%u",
+			 desc_id, status);
+	}
+	wma_injection_unmap_free(wma, nbuf);
+	wake_up_all(&wma_injection_ctx.idle_wait);
+	if (wma_injection_ctx.active)
+		wma_injection_queue_work();
+	return true;
+}
+
+bool wma_injection_dp_complete(void *wma_context, qdf_nbuf_t nbuf,
+			       int32_t status)
+{
+	uint16_t desc_id = QDF_NBUF_CB_MGMT_TXRX_DESC_ID(nbuf);
+	struct wma_injection_slot *slot;
+	unsigned long flags;
+	bool found = false;
+
+	(void)wma_context;
+
+	if ((desc_id & ~WMA_INJECTION_DESC_MASK) != WMA_INJECTION_DESC_BASE)
+		return false;
+	slot = &wma_injection_ctx.slots[desc_id % WMA_INJECTION_SLOT_COUNT];
+	spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+	if (slot->nbuf == nbuf && slot->desc_id == desc_id && slot->direct_dp) {
+		/* Status precedes DMA unmap and is not proof of returned ownership. */
+		slot->completion_status = status;
+		found = true;
+	}
+	spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+
+	return found;
+}
+
+void wma_injection_dp_release(qdf_nbuf_t nbuf, uint8_t slot_index)
+{
+	struct wma_injection_slot *slot;
+	int32_t status = -ENODATA;
+	unsigned long flags;
+	bool refill = false;
+
+	BUILD_BUG_ON(WMA_INJECTION_SLOT_COUNT != 256);
+	slot = &wma_injection_ctx.slots[slot_index];
+	spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+	if (slot->nbuf == nbuf && slot->direct_dp) {
+		status = slot->completion_status;
+		qdf_mem_zero(slot, sizeof(*slot));
+		if (wma_injection_ctx.in_flight)
+			wma_injection_ctx.in_flight--;
+		refill = true;
+	}
+	spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+
+	if (refill)
+		wake_up_all(&wma_injection_ctx.idle_wait);
+	if (refill && wma_injection_ctx.active)
+		wma_injection_queue_work();
+	if (refill) {
+		atomic64_inc(&injection_completed);
+		if (status < 0)
+			atomic64_inc(&injection_completion_unknown);
+		else if (status)
+			atomic64_inc(&injection_completion_failed);
+	}
+}
+
+void wma_injection_pre_stop_cleanup(void)
+{
+	qdf_nbuf_queue_t pending;
+	qdf_nbuf_t nbuf;
+	unsigned long flags;
+
+	if (!READ_ONCE(wma_injection_ctx.active))
+		return;
+	mutex_lock(&wma_injection_ctx.lifecycle_lock);
+	spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+	wma_injection_ctx.paused = true;
+	wma_injection_ctx.channel_change_paused = false;
+	spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+	flush_work(&wma_injection_ctx.work);
+	if (!wma_injection_wait_for_refill()) {
+		wma_warn("Timed out draining injection refill before WLAN stop");
+	} else {
+		mutex_lock(&wma_injection_ctx.helper_lock);
+		if (!wma_injection_wait_for_idle())
+			wma_warn("Timed out draining injection before WLAN stop");
+		else
+			__wma_injection_destroy_helper(wma_injection_ctx.wma);
+		mutex_unlock(&wma_injection_ctx.helper_lock);
+	}
+	/* Queued host buffers have no DMA owner and belong to the stopped session. */
+	qdf_nbuf_queue_init(&pending);
+	spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+	qdf_nbuf_queue_append(&pending, &wma_injection_ctx.pending);
+	qdf_nbuf_queue_init(&wma_injection_ctx.pending);
+	spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+	while ((nbuf = qdf_nbuf_queue_remove(&pending))) {
+		qdf_nbuf_reset_ctxt(nbuf);
+		qdf_nbuf_free(nbuf);
+	}
+	mutex_unlock(&wma_injection_ctx.lifecycle_lock);
+}
+
+static void wma_injection_init(tp_wma_handle wma)
+{
+	if (READ_ONCE(wma_injection_ctx.in_flight)) {
+		wma_err("Refusing to overwrite an injection owner still awaiting completion");
+		return;
+	}
+	qdf_mem_zero(&wma_injection_ctx, sizeof(wma_injection_ctx));
+	spin_lock_init(&wma_injection_ctx.lock);
+	mutex_init(&wma_injection_ctx.helper_lock);
+	mutex_init(&wma_injection_ctx.lifecycle_lock);
+	qdf_nbuf_queue_init(&wma_injection_ctx.pending);
+	atomic_set(&wma_injection_ctx.refill_busy, 0);
+	init_waitqueue_head(&wma_injection_ctx.refill_wait);
+	init_waitqueue_head(&wma_injection_ctx.idle_wait);
+	init_waitqueue_head(&wma_injection_ctx.peer_map_wait);
+	INIT_WORK(&wma_injection_ctx.work, wma_injection_work);
+	INIT_DELAYED_WORK(&wma_injection_ctx.reaper, wma_injection_reaper);
+	wma_injection_ctx.wma = wma;
+	wma_injection_ctx.initialized = true;
+	wma_injection_ctx.active = true;
+	schedule_delayed_work(&wma_injection_ctx.reaper, HZ);
+}
+
+static void wma_injection_deinit(tp_wma_handle wma)
+{
+	unsigned long flags;
+	qdf_nbuf_t nbuf;
+	int i;
+
+	if (!READ_ONCE(wma_injection_ctx.initialized))
+		return;
+
+	spin_lock_irqsave(&wma_injection_ctx.lock, flags);
+	wma_injection_ctx.active = false;
+	wma_injection_ctx.paused = true;
+	wma_injection_ctx.channel_change_paused = false;
+	spin_unlock_irqrestore(&wma_injection_ctx.lock, flags);
+	cancel_delayed_work_sync(&wma_injection_ctx.reaper);
+	cancel_work_sync(&wma_injection_ctx.work);
+	mutex_lock(&wma_injection_ctx.lifecycle_lock);
+	if (!wma_injection_wait_for_refill()) {
+		wma_warn("Timed out draining injection refill during WMA deinit");
+		wait_event(wma_injection_ctx.refill_wait,
+			   !atomic_read_acquire(
+				   &wma_injection_ctx.refill_busy));
+	}
+	mutex_lock(&wma_injection_ctx.helper_lock);
+	if (!wma_injection_wait_for_idle())
+		wma_warn("Timed out draining injection during WMA deinit");
+	else
+		__wma_injection_destroy_helper(wma);
+	mutex_unlock(&wma_injection_ctx.helper_lock);
+	mutex_unlock(&wma_injection_ctx.lifecycle_lock);
+	while ((nbuf = qdf_nbuf_queue_remove(&wma_injection_ctx.pending))) {
+		qdf_nbuf_reset_ctxt(nbuf);
+		qdf_nbuf_free(nbuf);
+	}
+	for (i = 0; i < WMA_INJECTION_SLOT_COUNT; i++) {
+		bool direct_dp;
+		unsigned long slot_flags;
+
+		spin_lock_irqsave(&wma_injection_ctx.lock, slot_flags);
+		nbuf = wma_injection_ctx.slots[i].nbuf;
+		direct_dp = wma_injection_ctx.slots[i].direct_dp;
+		/* DP still owns these buffers until its completion/free callback. */
+		if (!direct_dp) {
+			qdf_mem_zero(&wma_injection_ctx.slots[i],
+				     sizeof(wma_injection_ctx.slots[i]));
+			if (nbuf && wma_injection_ctx.in_flight)
+				wma_injection_ctx.in_flight--;
+		}
+		spin_unlock_irqrestore(&wma_injection_ctx.lock, slot_flags);
+		if (nbuf && !direct_dp)
+			wma_injection_unmap_free(wma, nbuf);
+	}
+}
+#endif /* FEATURE_FRAME_INJECTION_SUPPORT */
+
+
 struct wma_search_rate {
 	int32_t rate;
 	uint8_t flag;
@@ -1356,6 +2639,12 @@ wma_mgmt_tx_ack_comp_hdlr(void *wma_context, qdf_nbuf_t netbuf, int32_t status)
 	uint8_t vdev_id;
 
 	desc_id = QDF_NBUF_CB_MGMT_TXRX_DESC_ID(netbuf);
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	if (desc_id == WMA_MGMT_TX_INJECTION_DESC_ID) {
+		qdf_nbuf_free(netbuf);
+		return;
+	}
+#endif
 	vdev_id = mgmt_txrx_get_vdev_id(pdev, desc_id);
 
 	mgmt_params.vdev_id = vdev_id;
@@ -1380,6 +2669,12 @@ wma_mgmt_tx_dload_comp_hldr(void *wma_context, qdf_nbuf_t netbuf,
 
 	tp_wma_handle wma_handle = (tp_wma_handle) wma_context;
 	void *mac_context = wma_handle->mac_context;
+
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	if (QDF_NBUF_CB_MGMT_TXRX_DESC_ID(netbuf) ==
+	    WMA_MGMT_TX_INJECTION_DESC_ID)
+		return;
+#endif
 
 	wma_debug("Tx Complete Status %d", status);
 
@@ -1431,6 +2726,10 @@ QDF_STATUS wma_tx_attach(tp_wma_handle wma_handle)
 	/* Store the Mac Context */
 	wma_handle->mac_context = cds_handle->mac_context;
 
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	wma_injection_init(wma_handle);
+#endif
+
 	return QDF_STATUS_SUCCESS;
 }
 
@@ -1448,6 +2747,10 @@ QDF_STATUS wma_tx_detach(tp_wma_handle wma_handle)
 
 	/* Get the txRx Pdev ID */
 	uint8_t pdev_id = WMI_PDEV_ID_SOC;
+
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	wma_injection_deinit(wma_handle);
+#endif
 
 	if (!soc)
 		return QDF_STATUS_E_FAILURE;

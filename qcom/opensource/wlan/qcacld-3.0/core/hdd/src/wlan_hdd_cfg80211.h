@@ -35,6 +35,13 @@
 struct hdd_context;
 struct wlan_hdd_link_info;
 
+#if defined(FEATURE_MONITOR_MODE_SUPPORT) && defined(CONFIG_WIRELESS_EXT) && \
+	defined(FEATURE_FRAME_INJECTION_SUPPORT)
+struct iw_freq;
+int wlan_hdd_monitor_wext_set_freq(struct net_device *dev,
+				 const struct iw_freq *freq);
+#endif
+
 #ifdef WLAN_FEATURE_11BE_MLO
 #define EHT_OPMODE_SUPPORTED 2
 #else

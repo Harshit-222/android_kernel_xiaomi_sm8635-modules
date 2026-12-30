@@ -1015,6 +1015,13 @@ static int __wlan_hdd_cfg80211_vendor_scan(struct wiphy *wiphy,
 	request = qdf_mem_malloc(len);
 	if (!request)
 		goto error;
+	/*
+	 * channels[] is bounds-instrumented against n_channels (flexible
+	 * array member), so publish the allocation size before the first use
+	 * to avoid UBSAN traps on uninitialized heap memory. Shrunk to count
+	 * after the fill loop below.
+	 */
+	request->n_channels = n_channels;
 	if (n_ssid)
 		request->ssids = (void *)&request->channels[n_channels];
 	request->n_ssids = n_ssid;

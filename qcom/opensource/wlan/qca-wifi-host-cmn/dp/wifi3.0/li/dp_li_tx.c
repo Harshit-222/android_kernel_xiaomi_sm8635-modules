@@ -20,6 +20,7 @@
 #include "dp_types.h"
 #include "dp_tx.h"
 #include "dp_li_tx.h"
+#include "cdp_txrx_injection.h"
 #include "dp_tx_desc.h"
 #include <dp_internal.h>
 #include <dp_htt.h>
@@ -477,6 +478,9 @@ dp_tx_hw_enqueue_li(struct dp_soc *soc, struct dp_vdev *vdev,
 	hal_ring_handle_t hal_ring_hdl = NULL;
 
 	QDF_STATUS status = QDF_STATUS_E_RESOURCES;
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	struct cdp_injection_tx_guard injection_guard = {0};
+#endif
 
 	if (!dp_tx_is_desc_id_valid(soc, tx_desc->id)) {
 		dp_err_rl("Invalid tx desc id:%d", tx_desc->id);
@@ -557,6 +561,14 @@ dp_tx_hw_enqueue_li(struct dp_soc *soc, struct dp_vdev *vdev,
 
 	dp_tx_clear_consumed_hw_descs(soc, hal_ring_hdl);
 
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	if (cdp_nbuf_is_injection(tx_desc->nbuf) &&
+	    !wma_injection_tx_begin(tx_desc->nbuf, &injection_guard)) {
+		status = QDF_STATUS_E_AGAIN;
+		goto ring_access_fail;
+	}
+#endif
+
 	/* Sync cached descriptor with HW */
 
 	hal_tx_desc = hal_srng_src_get_next(soc->hal_soc, hal_ring_hdl);
@@ -570,7 +582,8 @@ dp_tx_hw_enqueue_li(struct dp_soc *soc, struct dp_vdev *vdev,
 	}
 
 	tx_desc->flags |= DP_TX_DESC_FLAG_QUEUED_TX;
-	dp_vdev_peer_stats_update_protocol_cnt_tx(vdev, tx_desc->nbuf);
+	if (tx_desc->tx_encap_type != htt_cmn_pkt_type_raw)
+		dp_vdev_peer_stats_update_protocol_cnt_tx(vdev, tx_desc->nbuf);
 	hal_tx_desc_sync(hal_tx_desc_cached, hal_tx_desc);
 	coalesce = dp_tx_attempt_coalescing(soc, vdev, tx_desc, tid,
 					    msdu_info, ring_id);
@@ -585,6 +598,9 @@ dp_tx_hw_enqueue_li(struct dp_soc *soc, struct dp_vdev *vdev,
 
 ring_access_fail:
 	dp_tx_ring_access_end_wrapper(soc, hal_ring_hdl, coalesce);
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	wma_injection_tx_end(&injection_guard);
+#endif
 	dp_pkt_add_timestamp(vdev, QDF_PKT_TX_DRIVER_EXIT,
 			     qdf_get_log_timestamp(), tx_desc->nbuf);
 
